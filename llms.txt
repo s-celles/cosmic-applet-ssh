@@ -1,0 +1,2 @@
+# COSMIC Applet · SSH
+- [Usage](docs/usage.md)
