@@ -6,8 +6,15 @@ add arguments, then reopen the session. Reinstalling replaces this file.
 
 By default the applet observes `sshd.service` and TCP port 22. For a different configuration
 append `--unit ssh.service --port 2222` to the desktop entry. For a temporary unit with
-a known lifetime in seconds add `--duration 1800`. The countdown is an estimate based on
+a known lifetime in seconds add `--duration 1800`. Without it, a whole-hour or whole-minute
+`RuntimeMaxSec` on the unit gives the lifetime. The countdown is an estimate based on
 systemd's monotonic start timestamp. The service manager is responsible for any time limit.
+
+When timers end the unit, for example after an extension, pass their pattern with
+`--end-timer 'access-end-*.timer'`. The heading then shows the wall-clock end, such as
+« Actif · jusqu’à 09:30 · 1 h 30 min », from the earliest active timer. If no timer
+answers, the heading reads « Actif, fin à vérifier » and never falls back to the unit's
+`RuntimeMaxSec`, which is then only a ceiling.
 
 TCP connections on this port can include unauthenticated connections. Session names are
 best-effort OpenSSH process titles in the service's cgroup. Hidden processes, multiplexing

@@ -15,9 +15,10 @@ class Status:
     remaining: int | None = None
     connections: tuple = ()
     sessions: tuple | None = None
+    until: str | None = None
 
 
-def summary(unit, duration, now, connections, sessions=None):
+def summary(unit, duration, now, connections, sessions=None, end=None, wall=None, timed=False):
     info = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
     state = info.get("ActiveState")
     if not state:
@@ -25,6 +26,18 @@ def summary(unit, duration, now, connections, sessions=None):
     if state != "active":
         return Status(False, "Arrêté" if state == "inactive" else "À vérifier")
     remaining = None
+    if timed and end is None:
+        # The unit limit is only a ceiling here, never the chosen duration.
+        return Status(True, "Actif, fin à vérifier", None, tuple(connections), sessions)
+    if end is not None:
+        wall = time.time() if wall is None else wall
+        until = time.strftime("%H:%M", time.localtime(end))
+        return Status(True, "Actif", max(0, int(end - wall)), tuple(connections), sessions, until)
+    if duration is None:
+        # systemctl formats these whole-hour or whole-minute limits for display.
+        match = re.fullmatch(r"([0-9]+)(h|min|s)", info.get("RuntimeMaxUSec", ""))
+        if match:
+            duration = int(match[1]) * {"h": 3600, "min": 60, "s": 1}[match[2]]
     if duration:
         since = int(info["ActiveEnterTimestampMonotonic"]) / 1_000_000
         remaining = max(0, duration - int(max(0, now - since)))
@@ -56,9 +69,23 @@ def session_names(group):
     return tuple(sorted(result))
 
 
-def read_status(unit, port, duration):
+def end_time(pattern):
+    # Extensions add timers before removing old ones, so the earliest armed end applies.
+    out = subprocess.check_output(
+        ["systemctl", "show", "--timestamp=unix", "-p", "ActiveState,NextElapseUSecRealtime", "--", pattern],
+        text=True, timeout=3, stderr=subprocess.DEVNULL)
+    found = []
+    for block in out.strip().split("\n\n"):
+        info = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        value = info.get("NextElapseUSecRealtime", "")
+        if info.get("ActiveState") == "active" and re.fullmatch(r"@[0-9]{1,12}", value):
+            found.append(int(value[1:]))
+    return min(found, default=None)
+
+
+def read_status(unit, port, duration, timer=None):
     props = subprocess.check_output(
-        ["systemctl", "show", "-p", "ActiveState,ActiveEnterTimestampMonotonic,ControlGroup",
+        ["systemctl", "show", "-p", "ActiveState,ActiveEnterTimestampMonotonic,RuntimeMaxUSec,ControlGroup",
          "--", unit], text=True, timeout=3, stderr=subprocess.DEVNULL)
     now = time.monotonic()
     if "ActiveState=active" not in props.splitlines():
@@ -71,7 +98,8 @@ def read_status(unit, port, duration):
     for line in sockets.splitlines():
         addr = line.split()[-1].rsplit(":", 1)[0].strip("[]")
         peers.append(str(ipaddress.ip_address(addr)))
-    return summary(props, duration, now, peers, session_names(group))
+    end = end_time(timer) if timer else None
+    return summary(props, duration, now, peers, session_names(group), end, timed=bool(timer))
 
 
 def run():
@@ -81,6 +109,7 @@ def run():
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--duration", type=int, help="Configured lifetime in seconds")
     parser.add_argument("--manager", help="Absolute path of a settings launcher")
+    parser.add_argument("--end-timer", help="Pattern of the timers that end the unit")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or (args.duration is not None and args.duration < 1):
         parser.error("Invalid port or duration")
@@ -89,8 +118,12 @@ def run():
         panel.heading(f"SSH   ·   Port {args.port}")
         if status:
             title = status.title
+            if status.until is not None:
+                title += f"   ·   jusqu’à {status.until}"
             if status.remaining is not None:
-                title += "   ·   %02d min %02d s" % divmod(status.remaining, 60)
+                hours, rest = divmod(status.remaining, 3600)
+                title += ("   ·   %d h %02d min" % (hours, rest // 60) if hours
+                          else "   ·   %02d min %02d s" % divmod(rest, 60))
             panel.heading(title)
         if status and status.active:
             if status.sessions is None:
@@ -106,7 +139,7 @@ def run():
             panel.separator()
             panel.action("Accès et clés autorisées…", lambda: panel.launch(args.manager))
 
-    Panel("SSH", lambda: read_status(args.unit, args.port, args.duration), menu, draw).start()
+    Panel("SSH", lambda: read_status(args.unit, args.port, args.duration, args.end_timer), menu, draw).start()
 
 
 def draw(cr):
